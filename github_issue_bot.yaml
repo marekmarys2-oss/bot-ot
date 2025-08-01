@@ -1,0 +1,128 @@
+# bot.py
+import os
+import json
+import requests
+from datetime import datetime
+
+GITHUB_EVENT_PATH = os.environ.get("GITHUB_EVENT_PATH")
+GH_TOKEN = os.environ.get("GH_TOKEN")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
+DISCORD_WEBHOOK_ALT = os.environ.get("DISCORD_WEBHOOK_ALT")  # webhook na kanał "wzór i podania"
+DISCORD_USER_TAG = os.environ.get("DISCORD_USER_TAG", "@everyone")
+FILTER_AUTHOR = os.environ.get("FILTER_AUTHOR")
+FILTER_KEYWORD = os.environ.get("FILTER_KEYWORD")
+
+with open(GITHUB_EVENT_PATH, 'r') as f:
+    event = json.load(f)
+
+if "issue" in event:
+    item = event["issue"]
+    item_type = "issue"
+elif "pull_request" in event:
+    item = event["pull_request"]
+    item_type = "pull_request"
+else:
+    print("Nieobsługiwane zdarzenie")
+    exit(1)
+
+repo = event.get("repository")
+if not item or not repo:
+    print("Brak danych o repozytorium lub zgłoszeniu.")
+    exit(1)
+
+owner = repo["owner"]["login"]
+repo_name = repo["name"]
+item_number = item["number"]
+title = item.get("title", "")
+url = item.get("html_url", "")
+author = item.get("user", {}).get("login", "nieznany")
+author_avatar = item.get("user", {}).get("avatar_url", "")
+timestamp = datetime.utcnow().isoformat()
+
+# Filtrowanie po autorze lub słowie kluczowym w tytule
+if FILTER_AUTHOR and author != FILTER_AUTHOR:
+    print(f"Pomijam - autor '{author}' nie jest filtrowanym '{FILTER_AUTHOR}'")
+    exit(0)
+
+if FILTER_KEYWORD and FILTER_KEYWORD.lower() not in title.lower():
+    print(f"Pomijam - tytuł nie zawiera słowa: {FILTER_KEYWORD}")
+    exit(0)
+
+comment_url = f"https://api.github.com/repos/{owner}/{repo_name}/issues/{item_number}/comments"
+label_url = f"https://api.github.com/repos/{owner}/{repo_name}/issues/{item_number}/labels"
+assignee_url = f"https://api.github.com/repos/{owner}/{repo_name}/issues/{item_number}/assignees"
+
+headers = {
+    "Authorization": f"Bearer {GH_TOKEN}",
+    "Accept": "application/vnd.github.v3+json"
+}
+
+# Komentarz powitalny
+comment_data = {
+    "body": f"👋 Dzięki za nowy {item_type}! Bot jest aktywny."
+}
+
+comment_resp = requests.post(comment_url, headers=headers, json=comment_data)
+if comment_resp.status_code == 201:
+    print("Komentarz dodany.")
+else:
+    print(f"Błąd komentarza ({comment_resp.status_code}): {comment_resp.text}")
+
+# Dodanie labela na podstawie tytułu
+title_lower = title.lower()
+labels = []
+if "bug" in title_lower:
+    labels.append("bug")
+elif "feature" in title_lower or "feat" in title_lower:
+    labels.append("enhancement")
+elif "wzór" in title_lower or "podanie" in title_lower:
+    labels.append("formularz")
+else:
+    labels.append("needs-triage")
+
+if labels:
+    label_data = {"labels": labels}
+    label_resp = requests.post(label_url, headers=headers, json=label_data)
+    if label_resp.status_code == 200:
+        print("Etykiety dodane.")
+    else:
+        print(f"Błąd etykiet ({label_resp.status_code}): {label_resp.text}")
+
+# Przypisanie autora jako assignee
+assign_data = {"assignees": [author]}
+assign_resp = requests.post(assignee_url, headers=headers, json=assign_data)
+if assign_resp.status_code == 201:
+    print(f"Przypisano {author} jako assignee.")
+elif assign_resp.status_code == 422:
+    print(f"Nie można przypisać {author} (może brak uprawnień w repozytorium).")
+else:
+    print(f"Błąd przypisania ({assign_resp.status_code}): {assign_resp.text}")
+
+# Discord embed z obrazem (avatar), timestamp i tagiem
+webhook_to_use = DISCORD_WEBHOOK_ALT if "formularz" in labels else DISCORD_WEBHOOK_URL
+
+if webhook_to_use:
+    discord_data = {
+        "content": f"{DISCORD_USER_TAG}",
+        "embeds": [
+            {
+                "title": f"📌 Nowe {item_type.title()} zgłoszenie",
+                "description": f"[{title}]({url})",
+                "color": 5814783,
+                "timestamp": timestamp,
+                "author": {
+                    "name": author,
+                    "icon_url": author_avatar
+                },
+                "fields": [
+                    {"name": "Repozytorium", "value": f"{owner}/{repo_name}", "inline": True},
+                    {"name": "Etykieta", "value": labels[0], "inline": True}
+                ]
+            }
+        ]
+    }
+    discord_resp = requests.post(webhook_to_use, json=discord_data)
+    if discord_resp.status_code in (200, 204):
+        print("Wysłano do Discorda.")
+    else:
+        print(f"Błąd Discorda ({discord_resp.status_code}): {discord_resp.text}")
